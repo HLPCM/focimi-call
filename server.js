@@ -4,9 +4,8 @@ const { URL } = require('url');
 const { WebSocketServer } = require('ws');
 
 const PORT = process.env.PORT || 3000;
-// Tùy chọn báo chuông khi điện thoại khóa màn hình (cài app miễn phí "ntfy" trên iPhone/Android và đăng ký cùng tên topic)
-const NTFY_TOPIC = process.env.NTFY_TOPIC || ''; // Ví dụ: "focimi_call_nha_hoang_987"
-const PUBLIC_URL = process.env.PUBLIC_URL || ''; // Ví dụ: "https://focimi-call.onrender.com"
+const NTFY_TOPIC = process.env.NTFY_TOPIC || '';
+const PUBLIC_URL = process.env.PUBLIC_URL || '';
 
 const rooms = new Map(); // room -> { esp, phone, pendingCallTs }
 
@@ -74,14 +73,17 @@ const PHONE_HTML = `<!DOCTYPE html>
 </div>
 <script>
 const params = new URLSearchParams(location.search);
-const ROOM = params.get('room') || 'mixue_westlake';
+let ROOM = params.get('room');
+if (!ROOM) {
+  ROOM = 'gia_dinh';
+  history.replaceState(null, '', '/?room=gia_dinh');
+}
 document.getElementById('roomLbl').textContent = 'Phòng: ' + ROOM;
 
 let ws = null, state = 'IDLE', muted = false, espOnline = false;
 let actx = null, micStream = null, micNode = null, nextPlay = 0;
 let callT0 = 0, timerId = null, ringId = null;
 
-// G.711 u-law khớp 100% với call.h trên ESP32
 function linear2ulaw(pcm) {
   const BIAS = 0x84, CLIP = 32635;
   let sign = pcm < 0 ? 0x80 : 0;
@@ -272,7 +274,7 @@ const wss = new WebSocketServer({ server, path: '/ws' });
 
 wss.on('connection', (ws, req) => {
   const u = new URL(req.url, `http://${req.headers.host}`);
-  const roomName = u.searchParams.get('room') || 'mixue_westlake';
+  const roomName = u.searchParams.get('room') || 'gia_dinh';
   const role = u.searchParams.get('role') === 'esp' ? 'esp' : 'phone';
   const room = getRoom(roomName);
 
@@ -281,7 +283,6 @@ wss.on('connection', (ws, req) => {
   }
   room[role] = ws;
 
-  // Báo trạng thái Online cho nhau
   if (role === 'esp') {
     safeSend(room.phone, 'ESP_ON');
     if (room.phone && room.phone.readyState === 1) safeSend(ws, 'PEER_ON');
@@ -289,7 +290,6 @@ wss.on('connection', (ws, req) => {
     safeSend(room.esp, 'PEER_ON');
     if (room.esp && room.esp.readyState === 1) {
       safeSend(ws, 'ESP_ON');
-      // Nếu ESP32 vừa bấm gọi trong vòng 45s trước lúc điện thoại mở web -> đổ chuông luôn!
       if (Date.now() - room.pendingCallTs < 45000) safeSend(ws, 'CALL');
     }
   }
