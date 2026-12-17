@@ -7,11 +7,18 @@ const PORT = process.env.PORT || 3000;
 const NTFY_TOPIC = process.env.NTFY_TOPIC || '';
 const PUBLIC_URL = process.env.PUBLIC_URL || '';
 
-const rooms = new Map(); // room -> { esp, phone, pendingCallTs, pendingCallMsg }
+const rooms = new Map(); // room -> { esp, phone, pendingCallTs, pendingCallMsg, incomingToEspTs, incomingCaller }
 
 function getRoom(name) {
   if (!rooms.has(name)) {
-    rooms.set(name, { esp: null, phone: null, pendingCallTs: 0, pendingCallMsg: 'CALL' });
+    rooms.set(name, {
+      esp: null,
+      phone: null,
+      pendingCallTs: 0,
+      pendingCallMsg: 'CALL',
+      incomingToEspTs: 0,
+      incomingCaller: ''
+    });
   }
   return rooms.get(name);
 }
@@ -153,14 +160,13 @@ function ui() {
   }
 }
 
-// Mở sẵn AudioContext + Mic NGAY TRONG cú bấm nút (bắt buộc cho iPhone Safari)
 async function prepareAudio() {
   stopRingTone();
   if (!actx) actx = new (window.AudioContext || window.webkitAudioContext)();
   if (actx.state === 'suspended') await actx.resume();
   if (!spkGain) {
     spkGain = actx.createGain();
-    spkGain.gain.value = 1.6; // Khuếch đại loa nghe trên điện thoại
+    spkGain.gain.value = 1.6;
     spkGain.connect(actx.destination);
   }
   nextPlay = actx.currentTime + 0.06;
@@ -174,7 +180,7 @@ async function prepareAudio() {
     const src = actx.createMediaStreamSource(micStream);
     const proc = actx.createScriptProcessor(2048, 1, 1);
     micMuteGain = actx.createGain();
-    micMuteGain.gain.value = 0; // Không phát ngược tiếng mic ra loa điện thoại
+    micMuteGain.gain.value = 0;
 
     const ratio = actx.sampleRate / 8000;
     let acc = [], phase = 0;
@@ -228,7 +234,6 @@ function stopAudio() {
   if (wakeLock) { try { wakeLock.release(); } catch (_) {} wakeLock = null; }
 }
 
-// Nội suy từ 8000Hz lên đúng sampleRate của iPhone (48000Hz) để Safari không bị lỗi
 function playIncoming(buf) {
   if (!actx || state !== 'ACTIVE') return;
   try {
@@ -259,7 +264,7 @@ function playIncoming(buf) {
 async function onCall() {
   if (!ws || ws.readyState !== 1) return;
   try {
-    await prepareAudio(); // Xin quyền Mic ngay khi bấm Gọi!
+    await prepareAudio();
     state = 'OUT'; ui();
     ws.send('CALL');
   } catch (e) {
@@ -369,7 +374,18 @@ wss.on('connection', (ws, req) => {
       room.pendingCallTs = Date.now();
       room.pendingCallMsg = txt;
       sendPushNotify(roomName, txt);
-    } else if (txt === 'ACCEPT' || txt === 'HANGUP') {
+    } else if (role === 'phone') {
+      if (txt === 'CALL' || txt.startsWith('CALL:')) {
+        room.incomingToEspTs = Date.now();
+        if (txt.endsWith(':CHA')) room.incomingCaller = 'CHA';
+        else if (txt.endsWith(':ME')) room.incomingCaller = 'ME';
+        else room.incomingCaller = 'CHA';
+      } else if (txt === 'ACCEPT' || txt === 'HANGUP') {
+        room.incomingToEspTs = 0;
+        room.incomingCaller = '';
+      }
+    }
+    if (txt === 'ACCEPT' || txt === 'HANGUP') {
       room.pendingCallTs = 0;
     }
     safeSend(peer, txt, false);
@@ -382,6 +398,14 @@ wss.on('connection', (ws, req) => {
       room.pendingCallTs = 0;
       safeSend(peer, 'ESP_OFF');
     } else {
+      const hasPendingIncoming =
+        room.incomingToEspTs > 0 && (Date.now() - room.incomingToEspTs < 90000);
+      if (hasPendingIncoming) {
+        const tag = room.incomingCaller === 'ME' ? 'MISSED:ME' : 'MISSED:CHA';
+        safeSend(peer, tag);
+      }
+      room.incomingToEspTs = 0;
+      room.incomingCaller = '';
       safeSend(peer, 'PEER_OFF');
     }
     safeSend(peer, 'HANGUP');
