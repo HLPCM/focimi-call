@@ -175,8 +175,8 @@ async function startAudio() {
       phase += ratio;
     }
     phase -= inp.length;
-    while (acc.length >= 160) {
-      ws.send(new Uint8Array(acc.splice(0, 160)));
+    while (acc.length >= 480) {
+      ws.send(new Uint8Array(acc.splice(0, 480)));
     }
   };
   src.connect(proc);
