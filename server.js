@@ -250,7 +250,7 @@ function connect() {
     const m = ev.data;
     if (m === 'ESP_ON')  { espOnline = true; ui(); }
     if (m === 'ESP_OFF') { espOnline = false; ui(); }
-    if (m === 'CALL' && state === 'IDLE') { state = 'IN'; ui(); playRingTone(); }
+    if ((m === 'CALL' || m.startsWith('CALL:')) && state === 'IDLE') { state = 'IN'; ui(); playRingTone(); }
     if (m === 'ACCEPT' && state === 'OUT') {
       state = 'ACTIVE'; muted = false; ui();
       try { await startAudio(); } catch (e) { onHangup(); }
@@ -302,7 +302,7 @@ wss.on('connection', (ws, req) => {
     }
     const txt = data.toString();
     if (txt === 'PING') { safeSend(ws, 'PONG'); return; }
-    if (txt === 'CALL' && role === 'esp') {
+    if ((txt === 'CALL' || txt.startsWith('CALL:')) && role === 'esp') {
       room.pendingCallTs = Date.now();
       sendPushNotify(roomName);
     } else if (txt === 'ACCEPT' || txt === 'HANGUP') {
