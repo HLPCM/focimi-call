@@ -7,10 +7,12 @@ const PORT = process.env.PORT || 3000;
 const NTFY_TOPIC = process.env.NTFY_TOPIC || '';
 const PUBLIC_URL = process.env.PUBLIC_URL || '';
 
-const rooms = new Map(); // room -> { esp, phone, pendingCallTs }
+const rooms = new Map(); // room -> { esp, phone, pendingCallTs, pendingCallMsg }
 
 function getRoom(name) {
-  if (!rooms.has(name)) rooms.set(name, { esp: null, phone: null, pendingCallTs: 0 });
+  if (!rooms.has(name)) {
+    rooms.set(name, { esp: null, phone: null, pendingCallTs: 0, pendingCallMsg: 'CALL' });
+  }
   return rooms.get(name);
 }
 
@@ -18,20 +20,24 @@ function safeSend(ws, data, isBin = false) {
   if (ws && ws.readyState === 1) ws.send(data, { binary: isBin });
 }
 
-function sendPushNotify(roomName) {
+function sendPushNotify(roomName, callMsg = 'CALL') {
   if (!NTFY_TOPIC) return;
+  let who = 'dien thoai';
+  if (callMsg.endsWith('CHA')) who = 'Cha';
+  else if (callMsg.endsWith('ME')) who = 'Me';
+
   const callLink = PUBLIC_URL ? `${PUBLIC_URL}/?room=${encodeURIComponent(roomName)}&auto=1` : '';
   const req = https.request(`https://ntfy.sh/${encodeURIComponent(NTFY_TOPIC)}`, {
     method: 'POST',
     headers: {
-      'Title': 'Man hinh dang goi dien!',
+      'Title': `Man hinh dang goi ${who}!`,
       'Priority': 'urgent',
       'Tags': 'telephone_receiver',
       ...(callLink ? { 'Click': callLink } : {})
     }
   });
   req.on('error', () => {});
-  req.write(`Phong [${roomName}] dang goi. Bam vao day de nghe may!`);
+  req.write(`Phong [${roomName}] dang goi ${who}. Bam vao day de nghe may!`);
   req.end();
 }
 
@@ -81,8 +87,9 @@ if (!ROOM) {
 document.getElementById('roomLbl').textContent = 'Phòng: ' + ROOM;
 
 let ws = null, state = 'IDLE', muted = false, espOnline = false;
-let actx = null, micStream = null, micNode = null, nextPlay = 0;
-let callT0 = 0, timerId = null, ringId = null;
+let incomingLabel = 'MÀN HÌNH';
+let actx = null, micStream = null, micNode = null, micMuteGain = null, spkGain = null, nextPlay = 0;
+let callT0 = 0, timerId = null, ringId = null, wakeLock = null;
 
 function linear2ulaw(pcm) {
   const BIAS = 0x84, CLIP = 32635;
@@ -111,7 +118,7 @@ function playRingTone() {
       if (c.state === 'suspended') return;
       const o = c.createOscillator(), g = c.createGain();
       o.type = 'sine'; o.frequency.value = 880;
-      g.gain.setValueAtTime(0.12, c.currentTime);
+      g.gain.setValueAtTime(0.15, c.currentTime);
       g.gain.exponentialRampToValueAtTime(0.001, c.currentTime + 0.35);
       o.connect(g); g.connect(c.destination);
       o.start(); o.stop(c.currentTime + 0.36);
@@ -136,7 +143,7 @@ function ui() {
     s.textContent = 'Đang đổ chuông màn hình...';
     bH.classList.remove('hide');
   } else if (state === 'IN') {
-    s.textContent = '🔔 MÀN HÌNH ĐANG GỌI ĐẾN!';
+    s.textContent = '🔔 ' + incomingLabel + ' ĐANG GỌI ĐẾN!';
     bA.classList.remove('hide'); bH.classList.remove('hide');
   } else if (state === 'ACTIVE') {
     s.textContent = 'Đang đàm thoại 2 chiều';
@@ -146,42 +153,64 @@ function ui() {
   }
 }
 
-async function startAudio() {
+// Mở sẵn AudioContext + Mic NGAY TRONG cú bấm nút (bắt buộc cho iPhone Safari)
+async function prepareAudio() {
   stopRingTone();
   if (!actx) actx = new (window.AudioContext || window.webkitAudioContext)();
   if (actx.state === 'suspended') await actx.resume();
+  if (!spkGain) {
+    spkGain = actx.createGain();
+    spkGain.gain.value = 1.6; // Khuếch đại loa nghe trên điện thoại
+    spkGain.connect(actx.destination);
+  }
   nextPlay = actx.currentTime + 0.06;
 
-  micStream = await navigator.mediaDevices.getUserMedia({
-    audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 }
-  });
-  const src = actx.createMediaStreamSource(micStream);
-  const proc = actx.createScriptProcessor(2048, 1, 1);
-  micNode = proc;
+  if (!micStream) {
+    micStream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 }
+    });
+  }
+  if (!micNode) {
+    const src = actx.createMediaStreamSource(micStream);
+    const proc = actx.createScriptProcessor(2048, 1, 1);
+    micMuteGain = actx.createGain();
+    micMuteGain.gain.value = 0; // Không phát ngược tiếng mic ra loa điện thoại
 
-  const ratio = actx.sampleRate / 8000;
-  let acc = [], phase = 0;
+    const ratio = actx.sampleRate / 8000;
+    let acc = [], phase = 0;
 
-  proc.onaudioprocess = (ev) => {
-    if (state !== 'ACTIVE' || !ws || ws.readyState !== 1) return;
-    const inp = ev.inputBuffer.getChannelData(0);
-    while (phase < inp.length) {
-      const idx = Math.floor(phase);
-      const frac = phase - idx;
-      const s0 = inp[idx], s1 = inp[Math.min(idx + 1, inp.length - 1)];
-      const sample = muted ? 0 : (s0 + (s1 - s0) * frac);
-      const pcm = Math.max(-32767, Math.min(32767, Math.round(sample * 32767)));
-      acc.push(linear2ulaw(pcm));
-      phase += ratio;
+    proc.onaudioprocess = (ev) => {
+      if (state !== 'ACTIVE' || !ws || ws.readyState !== 1) return;
+      const inp = ev.inputBuffer.getChannelData(0);
+      while (phase < inp.length) {
+        const idx = Math.floor(phase);
+        const frac = phase - idx;
+        const s0 = inp[idx], s1 = inp[Math.min(idx + 1, inp.length - 1)];
+        const sample = muted ? 0 : (s0 + (s1 - s0) * frac);
+        const pcm = Math.max(-32767, Math.min(32767, Math.round(sample * 32767)));
+        acc.push(linear2ulaw(pcm));
+        phase += ratio;
+      }
+      phase -= inp.length;
+      while (acc.length >= 480) {
+        ws.send(new Uint8Array(acc.splice(0, 480)));
+      }
+    };
+    src.connect(proc);
+    proc.connect(micMuteGain);
+    micMuteGain.connect(actx.destination);
+    micNode = proc;
+  }
+
+  try {
+    if (navigator.wakeLock && !wakeLock) {
+      wakeLock = await navigator.wakeLock.request('screen');
     }
-    phase -= inp.length;
-    while (acc.length >= 480) {
-      ws.send(new Uint8Array(acc.splice(0, 480)));
-    }
-  };
-  src.connect(proc);
-  proc.connect(actx.destination);
+  } catch (_) {}
+}
 
+function startCallTimer() {
+  if (timerId) clearInterval(timerId);
   callT0 = Date.now();
   timerId = setInterval(() => {
     const sec = Math.floor((Date.now() - callT0) / 1000);
@@ -193,39 +222,67 @@ async function startAudio() {
 function stopAudio() {
   stopRingTone();
   if (timerId) { clearInterval(timerId); timerId = null; }
-  if (micNode) { micNode.disconnect(); micNode = null; }
+  if (micNode) { try { micNode.disconnect(); } catch (_) {} micNode = null; }
+  if (micMuteGain) { try { micMuteGain.disconnect(); } catch (_) {} micMuteGain = null; }
   if (micStream) { micStream.getTracks().forEach(t => t.stop()); micStream = null; }
+  if (wakeLock) { try { wakeLock.release(); } catch (_) {} wakeLock = null; }
 }
 
+// Nội suy từ 8000Hz lên đúng sampleRate của iPhone (48000Hz) để Safari không bị lỗi
 function playIncoming(buf) {
   if (!actx || state !== 'ACTIVE') return;
-  const u8 = new Uint8Array(buf);
-  const ab = actx.createBuffer(1, u8.length, 8000);
-  const ch = ab.getChannelData(0);
-  for (let i = 0; i < u8.length; i++) ch[i] = ulaw2linear(u8[i]) / 32768;
-  const src = actx.createBufferSource();
-  src.buffer = ab;
-  src.connect(actx.destination);
-  const now = actx.currentTime;
-  if (nextPlay < now || nextPlay > now + 0.35) nextPlay = now + 0.06;
-  src.start(nextPlay);
-  nextPlay += ab.duration;
+  try {
+    const u8 = new Uint8Array(buf);
+    const outRate = actx.sampleRate;
+    const ratio = outRate / 8000;
+    const outLen = Math.max(1, Math.floor(u8.length * ratio));
+    const ab = actx.createBuffer(1, outLen, outRate);
+    const ch = ab.getChannelData(0);
+    for (let i = 0; i < outLen; i++) {
+      const pos = i / ratio;
+      const idx = Math.floor(pos);
+      const frac = pos - idx;
+      const s0 = ulaw2linear(u8[idx]) / 32768;
+      const s1 = ulaw2linear(u8[Math.min(idx + 1, u8.length - 1)]) / 32768;
+      ch[i] = s0 + (s1 - s0) * frac;
+    }
+    const src = actx.createBufferSource();
+    src.buffer = ab;
+    src.connect(spkGain || actx.destination);
+    const now = actx.currentTime;
+    if (nextPlay < now || nextPlay > now + 0.35) nextPlay = now + 0.06;
+    src.start(nextPlay);
+    nextPlay += ab.duration;
+  } catch (_) {}
 }
 
 async function onCall() {
   if (!ws || ws.readyState !== 1) return;
-  if (!actx) actx = new (window.AudioContext || window.webkitAudioContext)();
-  await actx.resume();
-  state = 'OUT'; ui();
-  ws.send('CALL');
+  try {
+    await prepareAudio(); // Xin quyền Mic ngay khi bấm Gọi!
+    state = 'OUT'; ui();
+    ws.send('CALL');
+  } catch (e) {
+    alert('Cần cấp quyền Micro trên trình duyệt để gọi điện!');
+    stopAudio();
+  }
 }
+
 async function onAccept() {
   if (!ws || ws.readyState !== 1) return;
-  state = 'ACTIVE'; muted = false; ui();
-  try { await startAudio(); ws.send('ACCEPT'); }
-  catch (e) { alert('Cần cấp quyền Micro để đàm thoại!'); onHangup(); }
+  try {
+    await prepareAudio();
+    state = 'ACTIVE'; muted = false; ui();
+    startCallTimer();
+    ws.send('ACCEPT');
+  } catch (e) {
+    alert('Cần cấp quyền Micro để đàm thoại!');
+    onHangup();
+  }
 }
+
 function onMute() { muted = !muted; ui(); }
+
 function onHangup() {
   if (ws && ws.readyState === 1 && state !== 'IDLE') ws.send('HANGUP');
   stopAudio(); state = 'IDLE'; muted = false; ui();
@@ -250,10 +307,16 @@ function connect() {
     const m = ev.data;
     if (m === 'ESP_ON')  { espOnline = true; ui(); }
     if (m === 'ESP_OFF') { espOnline = false; ui(); }
-    if ((m === 'CALL' || m.startsWith('CALL:')) && state === 'IDLE') { state = 'IN'; ui(); playRingTone(); }
+    if ((m === 'CALL' || m.startsWith('CALL:')) && state === 'IDLE') {
+      if (m.endsWith('CHA')) incomingLabel = 'MÀN HÌNH GỌI CHA';
+      else if (m.endsWith('ME')) incomingLabel = 'MÀN HÌNH GỌI MẸ';
+      else incomingLabel = 'MÀN HÌNH';
+      state = 'IN'; ui(); playRingTone();
+    }
     if (m === 'ACCEPT' && state === 'OUT') {
       state = 'ACTIVE'; muted = false; ui();
-      try { await startAudio(); } catch (e) { onHangup(); }
+      if (actx && actx.state === 'suspended') { try { await actx.resume(); } catch (_) {} }
+      startCallTimer();
     }
     if (m === 'HANGUP') { stopAudio(); state = 'IDLE'; muted = false; ui(); }
   };
@@ -290,7 +353,7 @@ wss.on('connection', (ws, req) => {
     safeSend(room.esp, 'PEER_ON');
     if (room.esp && room.esp.readyState === 1) {
       safeSend(ws, 'ESP_ON');
-      if (Date.now() - room.pendingCallTs < 45000) safeSend(ws, 'CALL');
+      if (Date.now() - room.pendingCallTs < 90000) safeSend(ws, room.pendingCallMsg || 'CALL');
     }
   }
 
@@ -304,7 +367,8 @@ wss.on('connection', (ws, req) => {
     if (txt === 'PING') { safeSend(ws, 'PONG'); return; }
     if ((txt === 'CALL' || txt.startsWith('CALL:')) && role === 'esp') {
       room.pendingCallTs = Date.now();
-      sendPushNotify(roomName);
+      room.pendingCallMsg = txt;
+      sendPushNotify(roomName, txt);
     } else if (txt === 'ACCEPT' || txt === 'HANGUP') {
       room.pendingCallTs = 0;
     }
